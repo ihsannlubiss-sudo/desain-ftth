@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Desain FTTH dari KMZ</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,sans-serif;display:flex;height:100vh;color:#102a33;background:#f3f7f8}
+aside{width:320px;overflow:auto;padding:16px;border-right:4px solid #0a6c74}
+#map{flex:1}
+h1{font-size:20px;margin:0 0 12px}
+label{display:block;margin:8px 0}
+input[type=number]{width:80px;float:right}
+button{width:100%;padding:10px;margin:6px 0;border:0;border-radius:4px;background:#0a6c74;color:#fff;font-weight:600;cursor:pointer}
+button:disabled{opacity:.4}
+fieldset{border:1px solid #bcd;margin:8px 0}
+table{width:100%;border-collapse:collapse}td{border-bottom:1px solid #cdd;padding:3px}
+@media(max-width:700px){body{flex-direction:column}aside{width:100%;height:50vh}}
+</style>
+</head>
+<body>
+<aside>
+<h1>Desain FTTH dari KMZ</h1>
+<label>KMZ/KML feeder + boundary atau rumah (pilih sekaligus)<input type="file" id="file" accept=".kmz,.kml" multiple></label>
+<label><input type="checkbox" id="auto" checked> Buat titik HC dari Boundary (jika ada)</label>
+<div id="folders"></div>
+<label>Rumah per ODP <input type="number" id="perOdp" value="10" min="1"></label>
+<label>ODP per ODC <input type="number" id="perOdc" value="4" min="1"></label>
+<label>Batas panjang precon HC (m) <input type="number" id="max" value="150" min="1"></label>
+<label>Jarak maks. rumah dari feeder (m) <input type="number" id="radius" value="100" min="1"></label>
+<label>Jarak maks. rumah dari jalan (m) <input type="number" id="road" value="25" min="5"></label>
+<label>Jarak antar tiang (m) <input type="number" id="gap" value="45" min="20" max="50"></label>
+<button id="run" disabled>Buat desain</button>
+<button id="save" disabled>Unduh KMZ hasil</button>
+<div id="out">Unggah KMZ Feeder bersama KMZ Boundary atau KMZ rumah/HC.</div>
+</aside>
+<div id="map"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const map=L.map('map',{preferCanvas:true}).setView([-6.2,106.82],12);
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Esri'}).addTo(map);
+const layer=L.featureGroup().addTo(map);
+let bounds=[],houses=[],feeders=[],result=null;
+
+const CLS={'Reguler':'#2f9e44','Warung':'#f783ac','Ruko':'#a61e4d','Kosong/Rusak':'#343a40'};
+const tagOf=t=>/kosong|rusak/i.test(t)?'Kosong/Rusak':/ruko/i.test(t)?'Ruko':/warung|toko|kios/i.test(t)?'Warung':null;
+const coords=el=>(el.getElementsByTagName('coordinates')[0]?.textContent||'').trim().split(/\s+/)
+  .map(s=>s.split(',').map(Number)).filter(a=>a.length>1&&a.every(isFinite)).map(a=>({lng:a[0],lat:a[1]}));
+const child=(el,t)=>[...el.children].find(c=>c.localName===t)?.textContent.trim();
+function folderOf(el){const p=[];for(let n=el.parentElement;n;n=n.parentElement)if(n.localName==='Folder')p.unshift(child(n,'name')||'Folder');return p.join(' / ')||'(tanpa folder)'}
+
+$('file').onchange=async e=>{
+  const files=[...e.target.files];if(!files.length)return;
+  houses=[];feeders=[];bounds=[];result=null;layer.clearLayers();$('save').disabled=$('run').disabled=true;
+  try{
+    for(const f of files){
+    let text;
+    if(/\.kmz$/i.test(f.name)){
+      const z=await JSZip.loadAsync(f),k=z.file(/\.kml$/i)[0];
+      if(!k)throw Error('Tidak ada file KML di dalam KMZ.');
+      text=await k.async('string');
+    }else text=await f.text();
+    const doc=new DOMParser().parseFromString(text,'text/xml');
+    for(const pm of doc.getElementsByTagName('Placemark')){
+      const name=child(pm,'name')||'',folder=f.name+': '+folderOf(pm);
+      for(const g of pm.getElementsByTagName('Polygon')){const o=g.getElementsByTagName('outerBoundaryIs')[0],c=o?coords(o):[];if(c.length>3)bounds.push(c)}
+      for(const p of pm.getElementsByTagName('Point')){const c=coords(p)[0];if(c)houses.push({...c,name:name||'HC-'+(houses.length+1),folder,tag:tagOf(name+' '+folderOf(pm)+' '+(child(pm,'description')||''))})}
+      for(const l of pm.getElementsByTagName('LineString')){const c=coords(l);if(c.length>3&&/boundary|batas/i.test(f.name+folder+name)&&dist(c[0],c[c.length-1])<10)bounds.push(c);
+        else if(c.length>1)feeders.push({pts:c,name:name||'Feeder',folder})}
+    }
+    }
+    if(bounds.length&&$('auto').checked){
+      $('out').textContent='Mencari bangunan di dalam Boundary…';
+      houses=await buildings();
+      if(!houses.length)throw Error('OpenStreetMap belum punya data bangunan di Boundary ini. Sertakan KMZ titik rumah/HC, lalu hilangkan centang Buat titik HC.');
+    }
+    if(!houses.length||!feeders.length)throw Error(`Ditemukan ${houses.length} titik rumah dan ${feeders.length} garis feeder. Keduanya dibutuhkan (rumah bisa dari Boundary).`);
+    pickers();draw();$('run').disabled=false;
+    $('run').onclick();
+  }catch(err){$('out').textContent='Gagal membaca file: '+err.message}
+};
+function pickers(){
+  $('folders').innerHTML='';
+  for(const [type,title,list] of [['h','Folder rumah/HC',houses],['f','Folder feeder',feeders]]){
+    const fs=document.createElement('fieldset');fs.innerHTML=`<legend>${title}</legend>`;
+    for(const name of new Set(list.map(x=>x.folder))){
+      const l=document.createElement('label'),c=document.createElement('input');
+      c.type='checkbox';c.checked=true;c.dataset.t=type;c.value=name;
+      c.onchange=()=>{result=null;$('save').disabled=true;draw(true)};
+      l.append(c,` ${name} (${list.filter(x=>x.folder===name).length})`);fs.append(l);
+    }
+    $('folders').append(fs);
+  }
+}
+const picked=(t,list)=>{const s=new Set([...document.querySelectorAll(`[data-t=${t}]:checked`)].map(c=>c.value));return list.filter(x=>s.has(x.folder))};
+
+const M=111320;
+const xy=(p,lat0)=>({x:p.lng*M*Math.cos(lat0*Math.PI/180),y:p.lat*M});
+const dist=(a,b)=>{const l=(a.lat+b.lat)/2,p=xy(a,l),q=xy(b,l);return Math.hypot(p.x-q.x,p.y-q.y)};
+const center=a=>({lat:a.reduce((s,p)=>s+p.lat,0)/a.length,lng:a.reduce((s,p)=>s+p.lng,0)/a.length});
+/* Bagi dua berulang pada sumbu terlebar, sehingga tiap kelompok terisi penuh */
+function split(pts,cap){
+  if(pts.length<=cap)return [pts];
+  const left=Math.floor(Math.ceil(pts.length/cap)/2)*cap,c=center(pts);
+  const xs=pts.map(p=>xy(p,c.lat)),span=k=>xs.reduce((m,p)=>Math.max(m,p[k]),-Infinity)-xs.reduce((m,p)=>Math.min(m,p[k]),Infinity);
+  const key=span('x')>span('y')?'lng':'lat',s=[...pts].sort((a,b)=>a[key]-b[key]);
+  return [...split(s.slice(0,left),cap),...split(s.slice(left),cap)];
+}
+function snap(p,lines){
+  let best,bd=Infinity;
+  for(const {pts} of lines)for(let i=1;i<pts.length;i++){
+    const a=xy(pts[i-1],p.lat),b=xy(pts[i],p.lat),q=xy(p,p.lat),dx=b.x-a.x,dy=b.y-a.y;
+    const t=Math.max(0,Math.min(1,((q.x-a.x)*dx+(q.y-a.y)*dy)/(dx*dx+dy*dy||1)));
+    const s={lat:pts[i-1].lat+t*(pts[i].lat-pts[i-1].lat),lng:pts[i-1].lng+t*(pts[i].lng-pts[i-1].lng)},d=dist(p,s);
+    if(d<bd){bd=d;best=s}
+  }
+  return best;
+}
+$('run').onclick=async()=>{
+  const all=picked('h',houses),fs=picked('f',feeders),n=+$('perOdp').value,m=+$('perOdc').value;
+  let radius=+$('radius').value,live=all.filter(h=>(h.manual?h.cls:h.tag)!=='Kosong/Rusak'),hs=live.filter(h=>fs.length&&dist(h,snap(h,fs))<=radius);
+  if(!hs.length||!fs.length||!(n>=1)||!(m>=1)){$('out').textContent='Tidak ada rumah yang bisa didesain. Centang folder rumah dan feeder, periksa kapasitas, atau perbesar jarak maksimum dari feeder.';result=null;$('save').disabled=true;draw();return}
+  const gap=Math.min(50,Math.max(20,+$('gap').value||45));
+  $('run').disabled=true;$('save').disabled=true;$('out').textContent='Mengambil data jalan dan menyusun desain…';
+  let g=null,straight=0;
+  try{g=await roads([...hs,...fs.flatMap(l=>l.pts)])}catch(e){console.warn(e)}
+  const nearFeeder=hs.length;
+  if(g)hs=hs.filter(h=>dist(h,g.near(h))<=+$('road').value);
+  if(!g||!hs.length){result=null;draw(true);$('run').disabled=false;$('out').textContent=g?'Tidak ada rumah di pinggir jalan dalam jangkauan feeder. Perbesar jarak dari jalan.':'Data jalan gagal diambil, jadi rumah pinggir jalan belum bisa dipilih. Klik Buat desain untuk mencoba lagi. '+netErr;return}
+  for(const h of hs)if(!h.manual)h.cls=h.tag||'Reguler';
+  const way=(prev,a,b)=>{const p=g&&path(g,prev,b);if(!p){straight++;return [a,b]}return [a,...p,b]};
+  const len=p=>p.reduce((t,x,i)=>i?t+dist(p[i-1],x):0,0);
+  const r={hs,fs,poles:[],odc:[],odp:[],drop:[],precon:[]},pad=i=>String(i).padStart(2,'0');
+  const groups=split(hs,n*m);
+  let no=0;
+  for(const [i,group] of groups.entries()){
+    $('out').textContent=`Menyusun ODC ${i+1} dari ${groups.length}…`;
+    await new Promise(f=>setTimeout(f));
+    const odps=split(group,n).map((g,j)=>{
+      const c=center(g),at=g.reduce((a,b)=>dist(b,c)<dist(a,c)?b:a);
+      const q=g?g.near(at):at;
+      return {lat:q.lat,lng:q.lng,name:`ODP-${pad(i+1)}-${pad(j+1)}`,homes:g};
+    });
+    const odc={...snap(center(odps),fs),name:'ODC-'+pad(i+1)};
+    odc.note=`${odps.length} ODP, ${group.length} HC`;r.odc.push(odc);
+    const from=g&&dijkstra(g,g.near(odc),odps);
+    for(const o of odps){
+      o.note=`${o.homes.length} HC, induk ${odc.name}`;r.odp.push(o);
+      const d=way(from,odc,o);
+      r.drop.push({name:`${odc.name} - ${o.name}`,pts:d,len:len(d)});
+      const prev=g&&dijkstra(g,g.near(o),o.homes);
+      for(const h of o.homes){h.name='NN-'+String(++no).padStart(4,'0');const c=way(prev,o,h);r.precon.push({name:`${o.name} - ${h.name}`,pts:c,len:len(c)})}
+    }
+  }
+  $('out').textContent='Menempatkan tiang…';await new Promise(f=>setTimeout(f,30));
+  r.poles=poles([...fs.map(l=>l.pts),...r.drop.map(l=>l.pts),...r.precon.map(l=>l.pts.slice(0,-1))],g,gap);
+  result=r;draw();$('save').disabled=false;$('run').disabled=false;
+  const sum=a=>Math.round(a.reduce((s,x)=>s+x.len,0)).toLocaleString('id-ID')+' m';
+  const long=r.precon.filter(x=>x.len>+$('max').value).length;
+  $('out').innerHTML=`<table>${[['Rumah/HC',hs.length],['Di luar jangkauan feeder (dihapus)',live.length-nearFeeder],['Bukan pinggir jalan (dihapus)',nearFeeder-hs.length],['Kosong/rusak (tidak dimasukkan)',all.length-live.length],...Object.keys(CLS).slice(0,3).map(k=>['HC '+k,hs.filter(h=>h.cls===k).length]),['ODC',r.odc.length],['ODP',r.odp.length],...['T6','T7','T9'].map(t=>['Tiang '+t,r.poles.filter(x=>x.type===t).length]),['Total precon distribusi',sum(r.drop)],['Total precon HC',sum(r.precon)],['Precon melebihi batas',long]].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</table><p>${g?`Jalur mengikuti jalan OpenStreetMap. ${straight} kabel ditarik lurus karena jalannya terputus.`:'Data jalan gagal diambil: semua kabel lurus dan tipe tiang belum akurat. Klik Buat desain untuk mencoba lagi.'} Klik titik tiang untuk mengganti T6/T7/T9, atau titik rumah untuk mengganti klasifikasinya (lalu klik Buat desain).</p>`;
+};
+const inside=(p,poly)=>poly.reduce((r,a,i)=>{const b=poly[(i||poly.length)-1];return (a.lat>p.lat)!==(b.lat>p.lat)&&p.lng<(b.lng-a.lng)*(p.lat-a.lat)/(b.lat-a.lat)+a.lng?!r:r},false);
+async function buildings(){
+  const all=bounds.flat(),la=all.map(p=>p.lat),ln=all.map(p=>p.lng),min=a=>a.reduce((x,y)=>Math.min(x,y)),max=a=>a.reduce((x,y)=>Math.max(x,y));
+  const q=`[out:json][timeout:90];(way[building](${min(la)},${min(ln)},${max(la)},${max(ln)});node[shop](${min(la)},${min(ln)},${max(la)},${max(ln)});node[amenity~"restaurant|cafe|fast_food"](${min(la)},${min(ln)},${max(la)},${max(ln)}););out center;`;
+  const res=await overpass(q,90000);
+  if(!res.ok)throw Error('server data bangunan sibuk ('+res.status+'), coba lagi.');
+  const els=(await res.json()).elements,shops=els.filter(e=>e.type==='node').map(e=>({lat:e.lat,lng:e.lon}));
+  const kind=(t,p)=>t.abandoned||t.ruins||t.disused||/ruins|collapsed|abandoned/.test(t.building)?'Kosong/Rusak':tagOf(t.name||'')||(/retail|commercial|shop/.test(t.building)?'Ruko':t.shop||/restaurant|cafe|fast_food/.test(t.amenity||'')||shops.some(q=>dist(p,q)<12)?'Warung':null);
+  return els.filter(e=>e.center).map(e=>{const p={lat:e.center.lat,lng:e.center.lon};return {...p,tag:kind(e.tags,p)}}).filter(p=>bounds.some(b=>inside(p,b))).map((p,i)=>({...p,name:'HC-'+(i+1),folder:'HC otomatis dari Boundary'}));
+}
+let netErr='';
+async function overpass(q,ms){
+  const fail=[];
+  for(const host of ['overpass-api.de/api','overpass.private.coffee/api','maps.mail.ru/osm/tools/overpass/api']){
+    $('out').textContent='Mengambil data peta dari '+host.split('/')[0]+'…';
+    try{
+      const res=await fetch('https://'+host+'/interpreter',{method:'POST',signal:AbortSignal.timeout(ms),body:new URLSearchParams({data:q})});
+      if(res.ok)return res;
+      fail.push(host.split('/')[0]+': '+res.status);
+    }catch(e){fail.push(host.split('/')[0]+': '+e.name)}
+  }
+  netErr=fail.join(', ');throw Error('Semua server peta gagal ('+netErr+')');
+}
+async function roads(pts){
+  const la=pts.map(p=>p.lat),ln=pts.map(p=>p.lng),min=a=>a.reduce((x,y)=>Math.min(x,y))-.002,max=a=>a.reduce((x,y)=>Math.max(x,y))+.002;
+  const q=`[out:json][timeout:60];way[highway][highway!~"motorway"](${min(la)},${min(ln)},${max(la)},${max(ln)});out geom;`;
+  const res=await overpass(q,60000);
+  if(!res.ok)throw Error(res.status);
+  const nodes=new Map(),grid=hash();
+  const node=p=>{const k=p.lat.toFixed(7)+','+p.lng.toFixed(7);let n=nodes.get(k);if(!n){n={lat:p.lat,lng:p.lng,adj:new Map(),main:false};nodes.set(k,n);grid.add(n)}return n};
+  for(const w of (await res.json()).elements){
+    const main=/^(trunk|primary|secondary|tertiary)/.test(w.tags.highway);
+    for(let i=1;i<w.geometry.length;i++){
+      const a={lat:w.geometry[i-1].lat,lng:w.geometry[i-1].lon},b={lat:w.geometry[i].lat,lng:w.geometry[i].lon},k=Math.ceil(dist(a,b)/10)||1;
+      let u=node(a);
+      for(let j=1;j<=k;j++){const v=node({lat:a.lat+(b.lat-a.lat)*j/k,lng:a.lng+(b.lng-a.lng)*j/k});if(u!==v){const d=dist(u,v);u.adj.set(v,d);v.adj.set(u,d);u.main||=main;v.main||=main}u=v}
+    }
+  }
+  if(!nodes.size)throw Error('tidak ada jalan');
+  const all=[...nodes.values()];
+  const memo=new Map();
+  return {grid,near:p=>{let n=memo.get(p);if(!n)memo.set(p,n=grid.near(p,60)||all.reduce((a,b)=>dist(b,p)<dist(a,p)?b:a));return n}};
+}
+/* indeks kisi agar pencarian titik terdekat cepat */
+function hash(){
+  const c=new Map(),S=.0006,key=(y,x)=>y+','+x;
+  return {add(p){const k=key(Math.floor(p.lat/S),Math.floor(p.lng/S));(c.get(k)||c.set(k,[]).get(k)).push(p)},
+    near(p,r){let best=null,bd=r;const y=Math.floor(p.lat/S),x=Math.floor(p.lng/S);
+      for(let i=-1;i<2;i++)for(let j=-1;j<2;j++)for(const q of c.get(key(y+i,x+j))||[]){const d=dist(p,q);if(d<=bd){bd=d;best=q}}return best}};
+}
+function dijkstra(g,src,targets){
+  const need=new Set(targets.map(t=>g.near(t)));
+  const best=new Map([[src,0]]),prev=new Map([[src,null]]),h=[[0,src]];
+  const push=x=>{let i=h.push(x)-1;while(i){const p=(i-1)>>1;if(h[p][0]<=x[0])break;h[i]=h[p];i=p}h[i]=x};
+  const pop=()=>{const top=h[0],x=h.pop();if(h.length){let i=0;for(;;){let k=2*i+1;if(k>=h.length)break;if(k+1<h.length&&h[k+1][0]<h[k][0])k++;if(h[k][0]>=x[0])break;h[i]=h[k];i=k}h[i]=x}return top};
+  while(h.length){const [d,u]=pop();if(d>best.get(u)||d>3000)continue;
+    need.delete(u);if(!need.size)break;
+    for(const [v,w] of u.adj)if(!(best.get(v)<=d+w)){best.set(v,d+w);prev.set(v,u);push([d+w,v])}}
+  return prev;
+}
+function path(g,prev,dst){let n=g.near(dst);if(!prev.has(n))return null;const p=[];for(;n;n=prev.get(n))p.unshift(n);return p}
+function poles(lines,g,gap){
+  const list=[],idx=hash();
+  const put=p=>{let q=idx.near(p,12);if(!q){const n=g?.grid.near(p,30),type=n?.adj.size>=4?'T9':n?.main?'T7':'T6';q={lat:p.lat,lng:p.lng,type,name:`${type}-${String(list.length+1).padStart(4,'0')}`};list.push(q);idx.add(q)}return q};
+  for(const l of lines){
+    if(!l.length)continue;
+    let last=put(l[0]),before=l[0];
+    for(let i=1;i<l.length;i++){
+      const a=l[i-1],b=l[i],k=Math.ceil(dist(a,b)/3)||1;
+      for(let j=1;j<=k;j++){
+        const s={lat:a.lat+(b.lat-a.lat)*j/k,lng:a.lng+(b.lng-a.lng)*j/k,},near=idx.near(s,8);
+        if(near)last=near;
+        else if(dist(last,s)>gap)last=put(before);
+        if(b.adj?.size>=4&&j===k)last=put(b);
+        before=s;
+      }
+    }
+    put(l[l.length-1]);
+  }
+  return list;
+}
+function draw(keep){
+  layer.clearLayers();
+  const line=(l,color,w)=>L.polyline(l.pts,{color,weight:w}).bindTooltip(l.name+(l.len?` (${Math.round(l.len)} m)`:'')).addTo(layer);
+  const dot=(p,color,r)=>L.circleMarker(p,{radius:r,color:'#fff',weight:1,fillColor:color,fillOpacity:1}).bindTooltip(p.name).addTo(layer);
+  bounds.forEach(b=>L.polyline(b,{color:'#ffffff',weight:2,dashArray:'6'}).addTo(layer));
+  picked('f',feeders).forEach(l=>line(l,'#ff3b30',5));
+  result?.precon.forEach(l=>line(l,l.len>+$('max').value?'#ff00ff':'#ffe14d',1));
+  result?.drop.forEach(l=>line(l,'#2ee6ff',3));
+  const used=result&&new Set(result.hs);
+  picked('h',houses).forEach(p=>{const k=p.manual?p.cls:p.cls||p.tag||'Reguler',m=dot(p,used&&!used.has(p)&&k!=='Kosong/Rusak'?'#adb5bd':CLS[k],4).setTooltipContent(esc(p.name+' - '+k));
+    m.on('click',()=>{const keys=Object.keys(CLS);p.cls=keys[(keys.indexOf(p.manual?p.cls:k)+1)%keys.length];p.manual=true;m.setStyle({fillColor:CLS[p.cls]}).setTooltipContent(esc(p.name+' - '+p.cls+' (klik Buat desain)'));$('save').disabled=true})});
+  result?.poles.forEach(p=>{const col={T6:'#ffffff',T7:'#000000',T9:'#e8006f'},m=dot(p,col[p.type],4);m.on('click',()=>{p.type={T6:'T7',T7:'T9',T9:'T6'}[p.type];p.name=p.name.replace(/T\d/,p.type);m.setStyle({fillColor:col[p.type]}).setTooltipContent(p.name)})});
+  result?.odp.forEach(p=>dot(p,'#f08c00',7));
+  result?.odc.forEach(p=>dot(p,'#7048e8',10));
+  if(layer.getLayers().length&&!keep)map.fitBounds(layer.getBounds());
+}
+const esc=s=>String(s).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+$('save').onclick=async()=>{
+  const r=result,ll=p=>`${p.lng},${p.lat},0`;
+  /* warna KML memakai urutan aabbggrr */
+  const style=(id,c,w)=>`<Style id="${id}"><IconStyle><color>${c}</color><Icon><href>http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href></Icon></IconStyle><LineStyle><color>${c}</color><width>${w}</width></LineStyle></Style>`;
+  const folder=(name,id,items)=>`<Folder><name>${name}</name>${items.map(i=>`<Placemark><name>${esc(i.name)}</name><description>${i.len?Math.round(i.len)+' m':esc(i.note||'')}</description><styleUrl>#${id}</styleUrl>${i.pts?`<LineString><tessellate>1</tessellate><coordinates>${i.pts.map(ll).join(' ')}</coordinates></LineString>`:`<Point><coordinates>${ll(i)}</coordinates></Point>`}</Placemark>`).join('')}</Folder>`;
+  const kml=`<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Desain FTTH</name>${style('T6','ffffffff',1)}${style('T7','ff000000',1)}${style('T9','ff6f00e8',1)}${style('odc','ffe84870',4)}${style('odp','ff008cf0',3)}${style('hc','ff449e2f',2)}${style('feeder','ff303bff',5)}${style('drop','ffffe62e',3)}${style('precon','ff4de1ff',1)}${folder('Boundary','feeder',bounds.map((b,i)=>({name:'Boundary '+(i+1),pts:b})))}${folder('ODC','odc',r.odc)}${folder('ODP','odp',r.odp)}${Object.keys(CLS).slice(0,3).map(k=>folder('HC '+k,'hc',r.hs.filter(h=>h.cls===k).sort((a,b)=>a.name.localeCompare(b.name,'en',{numeric:true})).map(h=>({...h,note:k})))).join('')}${['T6','T7','T9'].map(t=>folder('Tiang '+t,t,r.poles.filter(x=>x.type===t))).join('')}${folder('Kabel Feeder','feeder',r.fs)}${folder('Precon Distribusi','drop',r.drop)}${folder('Precon HC','precon',r.precon)}</Document></kml>`;
+  const zip=new JSZip();zip.file('doc.kml',kml);
+  const a=document.createElement('a');a.href=URL.createObjectURL(await zip.generateAsync({type:'blob',compression:'DEFLATE'}));
+  a.download='desain-ftth.kmz';a.click();
+};
+</script>
+</body>
+</html>
