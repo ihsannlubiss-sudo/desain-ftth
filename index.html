@@ -23,6 +23,7 @@ table{width:100%;border-collapse:collapse}td{border-bottom:1px solid #cdd;paddin
 <body>
 <aside>
 <h1>Desain FTTH dari KMZ</h1>
+<small>Versi 10</small>
 <label>KMZ/KML feeder + boundary atau rumah (pilih sekaligus)<input type="file" id="file" accept=".kmz,.kml" multiple></label>
 <label><input type="checkbox" id="auto" checked> Buat titik HC dari Boundary (jika ada)</label>
 <div id="folders"></div>
@@ -127,7 +128,8 @@ $('run').onclick=async()=>{
   const gap=Math.min(50,Math.max(20,+$('gap').value||45));
   $('run').disabled=true;$('save').disabled=true;$('out').textContent='Mengambil data jalan dan menyusun desain…';
   let g=null,straight=0;
-  try{g=await roads([...hs,...fs.flatMap(l=>l.pts)])}catch(e){console.warn(e)}
+  netErr='';
+  try{g=await roads([...hs,...fs.flatMap(l=>l.pts)])}catch(e){console.warn(e);netErr=netErr||e.message}
   const nearFeeder=hs.length;
   if(g)hs=hs.filter(h=>dist(h,g.near(h))<=+$('road').value);
   if(!g||!hs.length){result=null;draw(true);$('run').disabled=false;$('out').textContent=g?'Tidak ada rumah di pinggir jalan dalam jangkauan feeder. Perbesar jarak dari jalan.':'Data jalan gagal diambil, jadi rumah pinggir jalan belum bisa dipilih. Klik Buat desain untuk mencoba lagi. '+netErr;return}
@@ -180,8 +182,10 @@ async function overpass(q,ms){
     $('out').textContent='Mengambil data peta dari '+host.split('/')[0]+'…';
     try{
       const res=await fetch('https://'+host+'/interpreter',{method:'POST',signal:AbortSignal.timeout(ms),body:new URLSearchParams({data:q})});
-      if(res.ok)return res;
-      fail.push(host.split('/')[0]+': '+res.status);
+      if(!res.ok){fail.push(host.split('/')[0]+': '+res.status);continue}
+      const data=await res.json();
+      if(data.elements?.length&&!/error/i.test(data.remark||''))return {ok:true,json:async()=>data};
+      fail.push(host.split('/')[0]+': '+(data.remark||'data kosong'));
     }catch(e){fail.push(host.split('/')[0]+': '+e.name)}
   }
   netErr=fail.join(', ');throw Error('Semua server peta gagal ('+netErr+')');
