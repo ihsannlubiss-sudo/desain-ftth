@@ -140,10 +140,10 @@ $('run').onclick=async()=>{
   for(const [i,group] of groups.entries()){
     $('out').textContent=`Menyusun ODC ${i+1} dari ${groups.length}…`;
     await new Promise(f=>setTimeout(f));
-    const odps=split(group,n).map((g,j)=>{
-      const c=center(g),at=g.reduce((a,b)=>dist(b,c)<dist(a,c)?b:a);
+    const odps=split(group,n).map((hh,j)=>{
+      const c=center(hh),at=hh.reduce((a,b)=>dist(b,c)<dist(a,c)?b:a);
       const q=g?g.near(at):at;
-      return {lat:q.lat,lng:q.lng,name:`ODP-${pad(i+1)}-${pad(j+1)}`,homes:g};
+      return {lat:q.lat,lng:q.lng,name:`ODP-${pad(i+1)}-${pad(j+1)}`,homes:hh};
     });
     const odc={...snap(center(odps),fs),name:'ODC-'+pad(i+1)};
     odc.note=`${odps.length} ODP, ${group.length} HC`;r.odc.push(odc);
