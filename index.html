@@ -23,11 +23,12 @@ table{width:100%;border-collapse:collapse}td{border-bottom:1px solid #cdd;paddin
 <body>
 <aside>
 <h1>Desain FTTH dari KMZ</h1>
-<small>Versi 23</small>
+<small>Versi 26</small>
 <label>KMZ/KML feeder + boundary atau rumah (pilih sekaligus)<input type="file" id="file" accept=".kmz,.kml" multiple></label>
 <label><input type="checkbox" id="auto" checked> Buat titik HC dari Boundary (jika ada)</label>
 <div id="folders"></div>
 <label>Minimal rumah per ODP <input type="number" id="minOdp" value="10" min="1"></label>
+<label>Target rumah per ODP (mayoritas) <input type="number" id="tgtOdp" value="10" min="1"></label>
 <label>Maksimal rumah per ODP <input type="number" id="perOdp" value="12" min="1"></label>
 <label>Minimal ODP per ODC <input type="number" id="minOdc" value="3" min="1"></label>
 <label>Maksimal ODP per ODC <input type="number" id="perOdc" value="4" min="1"></label>
@@ -137,23 +138,24 @@ $('run').onclick=async()=>{
   const way=(prev,a,b)=>{const p=prev&&path(g,prev,b);return p?[a,...p,b]:null};
   const len=p=>p?p.reduce((t,x,i)=>i?t+dist(p[i-1],x):0,0):Infinity;
     const r={skip:[],hs,fs,branch:[],poles:[],odc:[],odp:[],drop:[],precon:[]},pad=i=>String(i).padStart(2,'0');
-  const maxLen=+$('max').value||150,minO=Math.min(n,Math.max(1,+$('minOdp').value||10)),minC=Math.min(m,Math.max(1,+$('minOdc').value||3));
+  const maxLen=+$('max').value||150,minO=Math.min(n,Math.max(1,+$('minOdp').value||10)),minC=Math.min(m,Math.max(1,+$('minOdc').value||3)),tgt=Math.min(n,Math.max(minO,+$('tgtOdp').value||10)),SEP=gap;
   /* 1) ODP: tiap rumah maksimal maxLen kabel dari ODP; sisa yang tidak memenuhi minimum dibuatkan ODP tersendiri */
   async function formOdps(houses,min){
-    const free=new Set(houses),out=[],deg=new Map([...free].map(a=>[a,0]));
+    const free=new Set(houses),out=[],taken=hash(),deg=new Map([...free].map(a=>[a,0]));
     for(const a of free)for(const b of free)if(Math.abs(a.lat-b.lat)<maxLen/110000&&dist(a,b)<=maxLen)deg.set(a,deg.get(a)+1);
     let k=0;
     for(const seed of [...free].sort((a,b)=>deg.get(a)-deg.get(b))){
       if(++k%100===0){$('out').textContent=`Membentuk ODP, rumah ${k} dari ${houses.length}…`;await new Promise(f=>setTimeout(f))}
       if(!free.has(seed))continue;
-      const cand=[...free].map(h=>({h,d:dist(seed,h)})).filter(x=>x.d<=maxLen).sort((a,b)=>a.d-b.d).slice(0,n).map(x=>x.h);
+      const cand=[...free].map(h=>({h,d:dist(seed,h)})).filter(x=>x.d<=maxLen).sort((a,b)=>a.d-b.d).slice(0,tgt).map(x=>x.h);
       if(cand.length<min)continue;
-      const c=center(cand),at=cand.reduce((a,b)=>dist(b,c)<dist(a,c)?b:a),q0=g.nearAny(c);
-      if(!q0)continue;
-      const dp=offsetPos(g,q0,dirAt(q0));let pos=dp?dp.pos:null,tempel=false;
-      if(!pos){const nh=cand.reduce((a,b)=>dist(b,q0)<dist(a,q0)?b:a);pos={lat:nh.lat,lng:nh.lng};tempel=true}
+      const c=center(cand),at=cand.reduce((a,b)=>dist(b,c)<dist(a,c)?b:a),q0x=null;
+      let q0=null,pos=null,tempel=false;
+      for(const nd of g.grid.all(c,150).slice(0,25)){const dp=offsetPos(g,nd,dirAt(nd));if(dp&&!taken.near(dp.pos,SEP)){q0=nd;pos=dp.pos;break}}
+      if(!pos){q0=g.nearAny(c);if(!q0)continue;const nh=cand.reduce((a,b)=>dist(b,q0)<dist(a,q0)?b:a);pos={lat:nh.lat,lng:nh.lng};tempel=true}
       const cabs=cand.map(h=>({h,c:[pos,h]})).filter(x=>len(x.c)<=maxLen);
       if(cabs.length<min)continue;
+      if(!tempel)taken.add(pos);
       out.push({lat:pos.lat,lng:pos.lng,node:q0,tempel,cabs,homes:cabs.map(x=>x.h)});
       for(const x of cabs)free.delete(x.h);
     }
@@ -184,6 +186,7 @@ $('run').onclick=async()=>{
   const l1=(c,S)=>{
     let best=null;
     for(const o of [...S].sort((a,b)=>c.reach.get(a).L-c.reach.get(b).L)){
+      if(S.some(x=>x!==o&&dist(x,c.pole)<SEP))continue;
       const cabs=o.homes.map(h=>({h,c:[c.l1pos,h]})).filter(x=>len(x.c)<=maxLen);
       if(cabs.length>=minO&&(!best||cabs.length>best.cabs.length))best={o,cabs};
       if(best&&best.cabs.length===o.homes.length)break;
@@ -201,7 +204,8 @@ $('run').onclick=async()=>{
       /* posisi ODC: minimalkan ODP terjauh, lalu total kabel */
       const score=c=>Math.max(...S.map(o=>c.reach.get(o).L))*1000+S.reduce((t,o)=>t+c.reach.get(o).L,0);
       let pick=null;
-      for(const c of cands.filter(c=>!c.banned&&S.every(o=>c.reach.has(o))).sort((a,b)=>score(a)-score(b)).slice(0,12)){
+      const clear=c=>list.every(o=>S.includes(o)||o.tempel||dist(o,c.pole)>=SEP)&&groups.every(gr=>dist(gr.c.pole,c.pole)>=SEP);
+      for(const c of cands.filter(c=>!c.banned&&S.every(o=>c.reach.has(o))&&clear(c)).sort((a,b)=>score(a)-score(b)).slice(0,12)){
         const x=l1(c,S);
         if(x&&(!pick||x.cabs.length>pick.x.cabs.length)){pick={c,x};if(x.cabs.length===x.o.homes.length)break}
       }
@@ -240,7 +244,7 @@ $('run').onclick=async()=>{
   result=r;draw();$('save').disabled=false;$('run').disabled=false;
   const sum=a=>Math.round(a.reduce((s,x)=>s+x.len,0)).toLocaleString('id-ID')+' m';
   const long=r.precon.filter(x=>x.len>+$('max').value).length;
-  $('out').innerHTML=`<table>${[['Rumah/HC',hs.length],['Tidak terlayani (tidak bisa memenuhi '+minO+'-'+n+' rumah/ODP dan '+minC+'-'+m+' ODP/ODC dalam 150 m)',live.length-hs.length],['Kosong/rusak (tidak dimasukkan)',all.length-live.length],...Object.keys(CLS).slice(0,3).map(k=>['HC '+k,hs.filter(h=>h.cls===k).length]),['ODC',r.odc.length],['ODP',r.odp.length],['ODP tempel di rumah (FASUM)',r.odp.filter(o=>o.tempel).length],['ODC di luar '+minC+'-'+m+' ODP',groups.filter(x=>x.odps.length<minC||x.odps.length>m).length],['ODP di luar '+minO+'-'+n+' rumah',r.odp.filter(o=>o.homes.length<minO||o.homes.length>n).length],...['T6','T7','T9'].map(t=>['Tiang '+t,r.poles.filter(x=>x.type===t).length]),['Total precon distribusi',sum(r.drop)],['Total precon HC',sum(r.precon)],['Precon HC bersilangan sebelum dirapikan',xBefore],['Precon HC masih bersilangan',xLeft],['Feeder yang berada di jalan OSM',fRoad+'%'],['Precon melebihi batas',long]].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</table><p>Topologi: ${groups.length===1?'1 ODC, gunakan looping feeder (tanpa branching).':groups.length<3?groups.length+' ODC berada langsung di jalur feeder, tanpa branching (minimal 3 ODC).':groups.length+' ODC berada langsung di jalur feeder, sehingga tidak ada kabel branching. Branching baru diperbolehkan bila ada kebutuhan topologi.'} ${xLeft?`<b>Masih ada ${xLeft} pasang precon HC bersilangan yang tidak bisa dipisahkan dalam batas 150 m, periksa manual.</b> `:''}Precon distribusi mengikuti jalan OSM; precon HC (jaring pink) ditarik lurus dari ODP ke rumah, maksimal 150 m. ${fRoad<80?'<b>Peringatan: feeder banyak menyimpang dari jalan OSM, periksa di Google Earth.</b> ':''}Posisi jalan tidak bisa dicek terhadap Street View dari aplikasi ini. Klik titik tiang untuk mengganti T6/T7/T9, atau titik rumah untuk mengganti klasifikasinya (lalu klik Buat desain).</p>`;
+  $('out').innerHTML=`<table>${[['Rumah/HC',hs.length],['Tidak terlayani (tidak bisa memenuhi '+minO+'-'+n+' rumah/ODP dan '+minC+'-'+m+' ODP/ODC dalam 150 m)',live.length-hs.length],['Kosong/rusak (tidak dimasukkan)',all.length-live.length],...Object.keys(CLS).slice(0,3).map(k=>['HC '+k,hs.filter(h=>h.cls===k).length]),['ODC',r.odc.length],['ODP',r.odp.length],['ODP tempel di rumah (FASUM)',r.odp.filter(o=>o.tempel).length],['ODP berisi tepat '+tgt+' rumah',r.odp.filter(o=>o.homes.length===tgt).length],['ODP berisi lebih dari '+tgt+' rumah',r.odp.filter(o=>o.homes.length>tgt).length],['ODP lebih dekat dari jarak antar tiang ('+SEP+' m)',r.odp.filter((a,i)=>!a.tempel&&r.odp.some((b,j)=>j!==i&&!b.tempel&&dist(a,b)<SEP)).length],['Tiang berisi lebih dari 1 ODP',r.odp.filter((a,i)=>!a.tempel&&r.odp.some((b,j)=>j>i&&!b.tempel&&dist(a,b)<3)).length],['ODC di luar '+minC+'-'+m+' ODP',groups.filter(x=>x.odps.length<minC||x.odps.length>m).length],['ODP di luar '+minO+'-'+n+' rumah',r.odp.filter(o=>o.homes.length<minO||o.homes.length>n).length],...['T6','T7','T9'].map(t=>['Tiang '+t,r.poles.filter(x=>x.type===t).length]),['Total precon distribusi',sum(r.drop)],['Total precon HC',sum(r.precon)],['Precon HC bersilangan sebelum dirapikan',xBefore],['Precon HC masih bersilangan',xLeft],['Feeder yang berada di jalan OSM',fRoad+'%'],['Precon melebihi batas',long]].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</table><p>Topologi: ${groups.length===1?'1 ODC, gunakan looping feeder (tanpa branching).':groups.length<3?groups.length+' ODC berada langsung di jalur feeder, tanpa branching (minimal 3 ODC).':groups.length+' ODC berada langsung di jalur feeder, sehingga tidak ada kabel branching. Branching baru diperbolehkan bila ada kebutuhan topologi.'} ${xLeft?`<b>Masih ada ${xLeft} pasang precon HC bersilangan yang tidak bisa dipisahkan dalam batas 150 m, periksa manual.</b> `:''}Precon distribusi mengikuti jalan OSM; precon HC (jaring pink) ditarik lurus dari ODP ke rumah, maksimal 150 m. ${fRoad<80?'<b>Peringatan: feeder banyak menyimpang dari jalan OSM, periksa di Google Earth.</b> ':''}Posisi jalan tidak bisa dicek terhadap Street View dari aplikasi ini. Klik titik tiang untuk mengganti T6/T7/T9, atau titik rumah untuk mengganti klasifikasinya (lalu klik Buat desain).</p>`;
 };
 const inside=(p,poly)=>poly.reduce((r,a,i)=>{const b=poly[(i||poly.length)-1];return (a.lat>p.lat)!==(b.lat>p.lat)&&p.lng<(b.lng-a.lng)*(p.lat-a.lat)/(b.lat-a.lat)+a.lng?!r:r},false);
 async function buildings(){
@@ -297,7 +301,8 @@ function hash(){
   const c=new Map(),S=.0006,key=(y,x)=>y+','+x;
   return {add(p){const k=key(Math.floor(p.lat/S),Math.floor(p.lng/S));(c.get(k)||c.set(k,[]).get(k)).push(p)},
     near(p,r){let best=null,bd=r;const y=Math.floor(p.lat/S),x=Math.floor(p.lng/S);
-      for(let i=-1;i<2;i++)for(let j=-1;j<2;j++)for(const q of c.get(key(y+i,x+j))||[]){const d=dist(p,q);if(d<=bd){bd=d;best=q}}return best}};
+      for(let i=-1;i<2;i++)for(let j=-1;j<2;j++)for(const q of c.get(key(y+i,x+j))||[]){const d=dist(p,q);if(d<=bd){bd=d;best=q}}return best},
+    all(p,r){const out=[],y=Math.floor(p.lat/S),x=Math.floor(p.lng/S);for(let i=-1;i<2;i++)for(let j=-1;j<2;j++)for(const q of c.get(key(y+i,x+j))||[]){const d=dist(p,q);if(d<=r)out.push([d,q])}return out.sort((a,b)=>a[0]-b[0]).map(v=>v[1])}};
 }
 function dijkstra(g,src,targets,cut=3000){
   if(!src)return new Map();
