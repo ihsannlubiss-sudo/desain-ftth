@@ -23,7 +23,7 @@ table{width:100%;border-collapse:collapse}td{border-bottom:1px solid #cdd;paddin
 <body>
 <aside>
 <h1>Desain FTTH dari KMZ</h1>
-<small>Versi 28</small>
+<small>Versi 31</small>
 <label>KMZ/KML feeder + boundary atau rumah (pilih sekaligus)<input type="file" id="file" accept=".kmz,.kml" multiple></label>
 <label><input type="checkbox" id="auto" checked> Buat titik HC dari Boundary (jika ada)</label>
 <div id="folders"></div>
@@ -180,7 +180,7 @@ $('run').onclick=async()=>{
     for(const o of [...S].sort((a,b)=>c.reach.get(a).L-c.reach.get(b).L)){
       if(S.some(x=>x!==o&&dist(x,c.pole)<SEP))continue;
       const cabs=o.homes.map(h=>({h,c:[c.l1pos,h]})).filter(x=>len(x.c)<=maxLen);
-      if(cabs.length>=minO&&(!best||cabs.length>best.cabs.length))best={o,cabs};
+      if(cabs.length>=(o.last?Math.min(minO,9):minO)&&(!best||cabs.length>best.cabs.length))best={o,cabs};
       if(best&&best.cabs.length===o.homes.length)break;
     }
     return best;
@@ -209,6 +209,14 @@ $('run').onclick=async()=>{
     }
     for(const o of [...open])for(const gr of groups)if(gr.odps.length<m&&gr.c.reach.has(o)){gr.odps.push(o);gr.small=gr.odps.length<minC;open.delete(o);break}
   };
+  const reachFor=async list=>{
+    for(const [ci,c] of cands.entries()){
+      if(ci%40===0){$('out').textContent=`Jarak antar ODP ${SEP} m: mencari posisi ODC di feeder ${ci+1} dari ${cands.length}…`;await new Promise(f=>setTimeout(f))}
+      const near=list.filter(o=>dist(c,o)<=maxLen);if(!near.length)continue;
+      const prev=dijkstra(g,c.node,near.map(o=>o.node),maxLen);
+      for(const o of near){const p=path(g,prev,o.node);if(!p)continue;const route=[c.pole,...p,o],L=len(route);if(L<=maxLen)c.reach.set(o,{L,route})}
+    }
+  };
   /* maksimalkan HP terlayani: jarak antar ODP dilonggarkan bertahap (tetap satu tiang satu ODP), hanya untuk rumah yang tersisa */
   const levels=[...new Set([gap,Math.max(12,Math.round(gap/2)),12])].sort((a,b)=>b-a);levels.push(12);
   let freeH=hs.slice();
@@ -218,15 +226,20 @@ $('run').onclick=async()=>{
     const taken=hash();groups.forEach(gr=>gr.odps.forEach(o=>{if(!o.tempel)taken.add(o)}));
     const list=(await formOdps(freeH,minO,taken)).out;
     if(!list.length)continue;
-    for(const [ci,c] of cands.entries()){
-      if(ci%40===0){$('out').textContent=`Jarak antar ODP ${SEP} m: mencari posisi ODC di feeder ${ci+1} dari ${cands.length}…`;await new Promise(f=>setTimeout(f))}
-      const near=list.filter(o=>dist(c,o)<=maxLen);if(!near.length)continue;
-      const prev=dijkstra(g,c.node,near.map(o=>o.node),maxLen);
-      for(const o of near){const p=path(g,prev,o.node);if(!p)continue;const route=[c.pole,...p,o],L=len(route);if(L<=maxLen)c.reach.set(o,{L,route})}
-    }
+    await reachFor(list);
     await pass(list,minC);
     const got=new Set(groups.flatMap(x=>x.odps).flatMap(o=>o.homes));
     freeH=hs.filter(h=>!got.has(h));
+  }
+  /* tahap terakhir, khusus sisa rumah di area akhir: satu ODP boleh berisi 9 HP; ODC tetap minimal 3 ODP */
+  if(freeH.length>=9){
+    SEP=12;
+    const taken=hash();groups.forEach(gr=>gr.odps.forEach(o=>{if(!o.tempel)taken.add(o)}));
+    const list=(await formOdps(freeH,Math.min(minO,9),taken)).out;list.forEach(o=>o.last=true);
+    if(list.length){
+      await reachFor(list);
+      await pass(list,minC);
+    }
   }
   r.hs=hs=groups.flatMap(x=>x.odps).flatMap(o=>o.homes);
   if(!groups.length){result=null;draw(true);$('run').disabled=false;$('out').textContent='Tidak ada ODC di jalur feeder yang bisa menjangkau ODP dengan panjang precon tersebut.';return}
@@ -261,7 +274,7 @@ $('run').onclick=async()=>{
   result=r;draw();$('save').disabled=false;$('run').disabled=false;
   const sum=a=>Math.round(a.reduce((s,x)=>s+x.len,0)).toLocaleString('id-ID')+' m';
   const long=[...r.precon,...r.drop].filter(x=>x.len>+$('max').value).length;
-  $('out').innerHTML=`<table>${[['Rumah/HC',hs.length],['Tidak terlayani (tidak bisa memenuhi '+minO+'-'+n+' rumah/ODP dan '+minC+'-'+m+' ODP/ODC dalam 150 m)',live.length-hs.length],['Kosong/rusak (tidak dimasukkan)',all.length-live.length],...Object.keys(CLS).slice(0,3).map(k=>['HC '+k,hs.filter(h=>h.cls===k).length]),['ODC',r.odc.length],['ODP',r.odp.length],['ODP tempel di rumah (FASUM)',r.odp.filter(o=>o.tempel).length],['ODP berisi tepat '+tgt+' rumah',r.odp.filter(o=>o.homes.length===tgt).length],['ODP berisi lebih dari '+tgt+' rumah',r.odp.filter(o=>o.homes.length>tgt).length],['ODP dengan jarak antar tiang diperlonggar (di bawah '+gap+' m)',r.odp.filter(o=>!o.tempel&&o.lvl<gap).length],['Tidak terlayani karena lebih dari '+2*maxLen+' m dari feeder',farCount],['Tidak terlayani karena aturan ODP/ODC',r.skip.length-farCount],['Tiang berisi lebih dari 1 ODP',r.odp.filter((a,i)=>!a.tempel&&r.odp.some((b,j)=>j>i&&!b.tempel&&dist(a,b)<3)).length],['ODC di luar '+minC+'-'+m+' ODP',groups.filter(x=>x.odps.length<minC||x.odps.length>m).length],['ODP di luar '+minO+'-'+n+' rumah',r.odp.filter(o=>o.homes.length<minO||o.homes.length>n).length],...['T6','T7','T9'].map(t=>['Tiang '+t,r.poles.filter(x=>x.type===t).length]),['Tiang feeder dipakai ulang precon distribusi',reused.size],['Tiang tambahan khusus precon distribusi dan ODP',r.poles.filter(x=>!x.feeder).length],['Total precon distribusi',sum(r.drop)],['Total precon HC',sum(r.precon)],['Precon HC bersilangan sebelum dirapikan',xBefore],['Precon HC masih bersilangan',xLeft],['Feeder yang berada di jalan OSM',fRoad+'%'],['Precon melebihi batas',long]].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</table><p>Topologi: ${groups.length===1?'1 ODC, gunakan looping feeder (tanpa branching).':groups.length<3?groups.length+' ODC berada langsung di jalur feeder, tanpa branching (minimal 3 ODC).':groups.length+' ODC berada langsung di jalur feeder, sehingga tidak ada kabel branching. Branching baru diperbolehkan bila ada kebutuhan topologi.'} ${xLeft?`<b>Masih ada ${xLeft} pasang precon HC bersilangan yang tidak bisa dipisahkan dalam batas 150 m, periksa manual.</b> `:''}Precon distribusi mengikuti jalan OSM; precon HC (jaring pink) ditarik lurus dari ODP ke rumah, maksimal 150 m. ${fRoad<80?'<b>Peringatan: feeder banyak menyimpang dari jalan OSM, periksa di Google Earth.</b> ':''}Posisi jalan tidak bisa dicek terhadap Street View dari aplikasi ini. Klik titik tiang untuk mengganti T6/T7/T9, atau titik rumah untuk mengganti klasifikasinya (lalu klik Buat desain).</p>`;
+  $('out').innerHTML=`<table>${[['Rumah/HC',hs.length],['Tidak terlayani (tidak bisa memenuhi '+minO+'-'+n+' rumah/ODP dan '+minC+'-'+m+' ODP/ODC dalam 150 m)',live.length-hs.length],['Kosong/rusak (tidak dimasukkan)',all.length-live.length],...Object.keys(CLS).slice(0,3).map(k=>['HC '+k,hs.filter(h=>h.cls===k).length]),['ODC',r.odc.length],['ODP',r.odp.length],['ODP tempel di rumah (FASUM)',r.odp.filter(o=>o.tempel).length],['ODP berisi tepat '+tgt+' rumah',r.odp.filter(o=>o.homes.length===tgt).length],['ODP berisi lebih dari '+tgt+' rumah',r.odp.filter(o=>o.homes.length>tgt).length],['ODP dengan jarak antar tiang diperlonggar (di bawah '+gap+' m)',r.odp.filter(o=>!o.tempel&&o.lvl<gap).length],['Tidak terlayani karena lebih dari '+2*maxLen+' m dari feeder',farCount],['Tidak terlayani karena aturan ODP/ODC',r.skip.length-farCount],['Tiang berisi lebih dari 1 ODP',r.odp.filter((a,i)=>!a.tempel&&r.odp.some((b,j)=>j>i&&!b.tempel&&dist(a,b)<3)).length],['ODC di luar '+minC+'-'+m+' ODP',groups.filter(x=>x.odps.length<minC||x.odps.length>m).length],['ODP di luar '+minO+'-'+n+' rumah (selain pengecualian sisa 9 HP)',r.odp.filter(o=>!(o.last&&o.homes.length===9)&&(o.homes.length<minO||o.homes.length>n)).length],['ODP sisa berisi 9 HP (pengecualian)',r.odp.filter(o=>o.homes.length===9).length],...['T6','T7','T9'].map(t=>['Tiang '+t,r.poles.filter(x=>x.type===t).length]),['Tiang feeder dipakai ulang precon distribusi',reused.size],['Tiang tambahan khusus precon distribusi dan ODP',r.poles.filter(x=>!x.feeder).length],['Total precon distribusi',sum(r.drop)],['Total precon HC',sum(r.precon)],['Precon HC bersilangan sebelum dirapikan',xBefore],['Precon HC masih bersilangan',xLeft],['Feeder yang berada di jalan OSM',fRoad+'%'],['Precon distribusi lebih dari '+maxLen+' m',r.drop.filter(x=>x.len>maxLen).length],['Precon HC lebih dari '+maxLen+' m',r.precon.filter(x=>x.len>maxLen).length]].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</table><p>Topologi: ${groups.length===1?'1 ODC, gunakan looping feeder (tanpa branching).':groups.length<3?groups.length+' ODC berada langsung di jalur feeder, tanpa branching (minimal 3 ODC).':groups.length+' ODC berada langsung di jalur feeder, sehingga tidak ada kabel branching. Branching baru diperbolehkan bila ada kebutuhan topologi.'} ${xLeft?`<b>Masih ada ${xLeft} pasang precon HC bersilangan yang tidak bisa dipisahkan dalam batas 150 m, periksa manual.</b> `:''}Precon distribusi mengikuti jalan OSM; precon HC (jaring pink) ditarik lurus dari ODP ke rumah, maksimal 150 m. ${fRoad<80?'<b>Peringatan: feeder banyak menyimpang dari jalan OSM, periksa di Google Earth.</b> ':''}Posisi jalan tidak bisa dicek terhadap Street View dari aplikasi ini. Klik titik tiang untuk mengganti T6/T7/T9, atau titik rumah untuk mengganti klasifikasinya (lalu klik Buat desain).</p>`;
 };
 const inside=(p,poly)=>poly.reduce((r,a,i)=>{const b=poly[(i||poly.length)-1];return (a.lat>p.lat)!==(b.lat>p.lat)&&p.lng<(b.lng-a.lng)*(p.lat-a.lat)/(b.lat-a.lat)+a.lng?!r:r},false);
 async function buildings(){
