@@ -23,9 +23,10 @@ table{width:100%;border-collapse:collapse}td{border-bottom:1px solid #cdd;paddin
 <body>
 <aside>
 <h1>Desain FTTH dari KMZ</h1>
-<small>Versi 33</small>
+<small>Versi 38</small>
 <label>KMZ/KML feeder + boundary atau rumah (pilih sekaligus)<input type="file" id="file" accept=".kmz,.kml" multiple></label>
 <label><input type="checkbox" id="auto" checked> Buat titik HC dari Boundary (jika ada)</label>
+<label><input type="checkbox" id="fwd" checked> Feeder digambar dari POP ke ujung (terminasi akhir di ujung gambar)</label>
 <div id="folders"></div>
 <label>Minimal rumah per ODP <input type="number" id="minOdp" value="10" min="1"></label>
 <label>Target rumah per ODP (mayoritas) <input type="number" id="tgtOdp" value="10" min="1"></label>
@@ -134,6 +135,9 @@ $('run').onclick=async()=>{
   netErr='';
   try{g=await roads([...hs,...fs.flatMap(l=>l.pts)])}catch(e){console.warn(e);netErr=netErr||e.message}
   if(!g){result=null;draw(true);$('run').disabled=false;$('out').textContent='Data jalan gagal diambil, padahal kabel wajib mengikuti jalan. Tidak ada desain yang dibuat. Klik Buat desain untuk mencoba lagi. '+netErr;return}
+  /* titik rumah/HC dianggap bangunan (radius 5 m), melengkapi data bangunan OSM yang sering tidak lengkap */
+  const hh=hash();all.forEach(h=>hh.add(h));
+  const ib0=g.inBuilding;g.inBuilding=p=>ib0(p)||!!hh.near(p,5);
   for(const h of hs)if(!h.manual)h.cls=h.tag||'Reguler';
   const way=(prev,a,b)=>{const p=prev&&path(g,prev,b);return p?[a,...p,b]:null};
   const len=p=>p?p.reduce((t,x,i)=>i?t+dist(p[i-1],x):0,0):Infinity;
@@ -141,7 +145,7 @@ $('run').onclick=async()=>{
   const maxLen=+$('max').value||150,minO=Math.min(n,Math.max(1,+$('minOdp').value||10)),minC=Math.min(m,Math.max(1,+$('minOdc').value||3)),tgt=Math.min(n,Math.max(minO,+$('tgtOdp').value||10));
   let SEP=gap;
   /* 1) ODP: tiap rumah maksimal maxLen kabel dari ODP, satu tiang satu ODP */
-  async function formOdps(houses,min,taken){
+  async function formOdps(houses,min,taken,last){
     const free=new Set(houses),out=[],deg=new Map([...free].map(a=>[a,0]));
     for(const a of free)for(const b of free)if(Math.abs(a.lat-b.lat)<maxLen/110000&&dist(a,b)<=maxLen)deg.set(a,deg.get(a)+1);
     let k=0;
@@ -153,11 +157,14 @@ $('run').onclick=async()=>{
       const c=center(cand);
       let q0=null,pos=null,tempel=false;
       for(const nd of g.grid.all(c,150).slice(0,25)){const dp=offsetPos(g,nd,dirAt(nd));if(dp&&!taken.near(dp.pos,SEP)){q0=nd;pos=dp.pos;break}}
-      if(!pos){q0=g.nearAny(c);if(!q0)continue;const nh=cand.reduce((a,b)=>dist(b,q0)<dist(a,q0)?b:a);pos={lat:nh.lat,lng:nh.lng};tempel=true}
+      let shared=null;
+      /* mentok: satu tiang boleh dua ODP, hanya di tahap akhir dan tidak lebih dari dua */
+      if(!pos&&last){const sh=taken.all(c,60).find(p=>(p.n||1)<2);if(sh){pos={lat:sh.lat,lng:sh.lng};q0=sh.node;shared=sh}}
+      if(!pos){if(!last)continue;q0=g.nearAny(c);if(!q0)continue;const nh=cand.reduce((a,b)=>dist(b,q0)<dist(a,q0)?b:a);pos={lat:nh.lat,lng:nh.lng};tempel=true}
       const cabs=cand.map(h=>({h,c:[pos,h]})).filter(x=>len(x.c)<=maxLen);
       if(cabs.length<min)continue;
-      if(!tempel)taken.add(pos);
-      out.push({lat:pos.lat,lng:pos.lng,node:q0,tempel,lvl:SEP,cabs,homes:cabs.map(x=>x.h)});
+      if(shared)shared.n=2;else if(!tempel){pos.node=q0;taken.add(pos)}
+      out.push({lat:pos.lat,lng:pos.lng,node:q0,tempel,shared:!!shared,lvl:SEP,cabs,homes:cabs.map(x=>x.h)});
       for(const x of cabs)free.delete(x.h);
     }
     for(const h of [...free])for(const o of out.filter(o=>o.cabs.length<n&&dist(o,h)<=maxLen).sort((a,b)=>dist(a,h)-dist(b,h))){
@@ -167,9 +174,10 @@ $('run').onclick=async()=>{
   }
   /* 2) ODC wajib di jalur feeder: kandidat tiap 20 m yang dekat jalan */
   const cands=[];let fTotal=0;
-  for(const l of fs)for(let i=1;i<l.pts.length;i++){
-    const a=l.pts[i-1],b=l.pts[i],kk=Math.max(1,Math.round(dist(a,b)/20)),dir=unit(a,b);
-    for(let j=0;j<kk;j++){const p={lat:a.lat+(b.lat-a.lat)*j/kk,lng:a.lng+(b.lng-a.lng)*j/kk},nd=g.grid.near(p,30);fTotal++;const pl=nd&&offsetPos(g,p,dir);if(pl){const cs=Math.cos(p.lat*Math.PI/180);cands.push({...p,node:nd,dir,pole:pl.pos,l1pos:{lat:pl.pos.lat+2*dir.x/M,lng:pl.pos.lng+2*dir.y/(M*cs)},reach:new Map()})}}
+  const cum=fs.map(()=>0);
+  for(const [li,l] of fs.entries())for(let i=1;i<l.pts.length;i++){
+    const a=l.pts[i-1],b=l.pts[i],sl=dist(a,b),base=cum[li],kk=Math.max(1,Math.round(sl/20)),dir=unit(a,b);cum[li]+=sl;
+    for(let j=0;j<kk;j++){const p={lat:a.lat+(b.lat-a.lat)*j/kk,lng:a.lng+(b.lng-a.lng)*j/kk},nd=g.grid.near(p,30);fTotal++;const pl=nd&&offsetPos(g,p,dir);if(pl){const cs=Math.cos(p.lat*Math.PI/180);cands.push({...p,li,pos:base+sl*j/kk,node:nd,dir,pole:pl.pos,l1pos:{lat:pl.pos.lat+2*dir.x/M,lng:pl.pos.lng+2*dir.y/(M*cs)},reach:new Map()})}}
   }
   const fRoad=Math.round(100*cands.length/(fTotal||1));
   if(!cands.length){result=null;draw(true);$('run').disabled=false;$('out').textContent='Feeder tidak berada di dekat jalan OpenStreetMap, jadi ODC tidak bisa ditempatkan di jalur feeder.';return}
@@ -229,8 +237,8 @@ $('run').onclick=async()=>{
   for(const lv of levels){
     if(!freeH.length)break;
     SEP=lv;
-    const taken=hash();groups.forEach(gr=>gr.odps.forEach(o=>{if(!o.tempel)taken.add(o)}));
-    const list=(await formOdps(freeH,minO,taken)).out;
+    const taken=hash();groups.forEach(gr=>gr.odps.forEach(o=>{if(o.tempel)return;const e=taken.near(o,1);if(e)e.n=2;else{o.n=1;taken.add(o)}}));
+    const list=(await formOdps(freeH,minO,taken,lv<=12)).out;
     if(!list.length)continue;
     await reachFor(list);
     await passMax(list);
@@ -240,8 +248,8 @@ $('run').onclick=async()=>{
   /* tahap terakhir, khusus sisa rumah di area akhir: satu ODP boleh berisi 9 HP; ODC tetap minimal 3 ODP */
   if(freeH.length>=9){
     SEP=12;
-    const taken=hash();groups.forEach(gr=>gr.odps.forEach(o=>{if(!o.tempel)taken.add(o)}));
-    const list=(await formOdps(freeH,Math.min(minO,9),taken)).out;list.forEach(o=>o.last=true);
+    const taken=hash();groups.forEach(gr=>gr.odps.forEach(o=>{if(o.tempel)return;const e=taken.near(o,1);if(e)e.n=2;else{o.n=1;taken.add(o)}}));
+    const list=(await formOdps(freeH,Math.min(minO,9),taken,true)).out;list.forEach(o=>o.last=true);
     if(list.length){
       await reachFor(list);
       await passMax(list);
@@ -271,16 +279,75 @@ $('run').onclick=async()=>{
     const first=gr.odps.find(o=>o.l1),rest=gr.odps.filter(o=>o!==first).sort((a,b)=>gr.reach.get(a).L-gr.reach.get(b).L),odps=[first,...rest];
     odps.forEach((o,j)=>o.name=`ODP ${String(i+1).padStart(3,'0')}_L${j+1}`+(o.tempel?' (TEMPEL)':''));
     const odc={lat:gr.c.pole.lat,lng:gr.c.pole.lng,name:'ODC '+pad(i+1)};
-    odc.note=`${odps.length} ODP, ${odps.reduce((t,o)=>t+o.homes.length,0)} HP`+(groups.length===1?', looping feeder':'')+(gr.small?', KURANG DARI MINIMAL ODP':'');r.odc.push(odc);
+    odc.note=`${odps.length} ODP, ${odps.reduce((t,o)=>t+o.homes.length,0)} HP`+(groups.length===1?', looping feeder':'')+(gr.small?', KURANG DARI MINIMAL ODP':'')+', splicing: feeder masuk/terminasi di ODC, precon distribusi keluar dari ODC';r.odc.push(odc);
     for(const o of odps){
-      o.small=o.homes.length<minO;o.note=(o.tempel?'ODP TEMPEL / ODP FASUM (ditempel di rumah), ':'')+`${o.homes.length} HP, induk ${odc.name}`+(o.small?', KURANG DARI MINIMAL HP':'');r.odp.push(o);
+      o.small=o.homes.length<minO;o.note=(o.tempel?'ODP TEMPEL / ODP FASUM (ditempel di rumah), ':'')+(o.shared?'ODP BERBAGI TIANG (2 ODP di satu tiang, terpaksa karena tidak ada tempat menanam tiang lain), ':'')+`${o.homes.length} HP, induk ${odc.name}`+(o.small?', KURANG DARI MINIMAL HP':'')+(o===first?' (precon distribusi via patchcore 3 m dari ODC)':'')+', splicing: hanya precon distribusi (masuk) dan precon HC (keluar), tanpa feeder';r.odp.push(o);
       if(o===first)r.drop.push({name:`${odc.name} - ${o.name}`,pts:[odc,o],len:0,patch:true});
-      else{const {L,route}=gr.reach.get(o);r.drop.push({name:`${odc.name} - ${o.name}`,pts:route,len:L})}
+      else{const {L,route}=gr.reach.get(o);r.drop.push({name:`${odc.name} - ${o.name}`,pts:route,len:L,tempel:o.tempel})}
       for(const {h,c} of o.cabs){h.name='NN-'+String(++no).padStart(4,'0');r.precon.push({name:h.name,pts:c,len:len(c)})}
     }
   }
+  /* OTB/OLT -> Feeder -> Closure (JC, hanya di percabangan/sambungan) -> ODC (terminasi akhir feeder) -> Precon Distribusi -> ODP -> Precon HC -> Homepass */
+  const cutAt=(pts,pos)=>{let cm=0;for(let i=1;i<pts.length;i++){const d=dist(pts[i-1],pts[i]);if(cm+d>=pos){const t=d?(pos-cm)/d:0,p={lat:pts[i-1].lat+(pts[i].lat-pts[i-1].lat)*t,lng:pts[i-1].lng+(pts[i].lng-pts[i-1].lng)*t};return [[...pts.slice(0,i),p],[p,...pts.slice(i)]]}cm+=d}return [pts,[]]};
+  const projOn=(pts,p)=>{let best={d:Infinity},cm=0;const cs=Math.cos(p.lat*Math.PI/180),px=p.lng*M*cs,py=p.lat*M;
+    for(let i=1;i<pts.length;i++){const a=pts[i-1],b=pts[i],sl=dist(a,b),ax=a.lng*M*cs,ay=a.lat*M,dx=b.lng*M*cs-ax,dy=b.lat*M-ay,t=Math.max(0,Math.min(1,((px-ax)*dx+(py-ay)*dy)/(dx*dx+dy*dy||1))),q={lat:a.lat+(b.lat-a.lat)*t,lng:a.lng+(b.lng-a.lng)*t},d=dist(p,q);
+      if(d<best.d)best={d,pos:cm+sl*t,pt:q};cm+=sl}
+    return best};
+  const fwd=$('fwd').checked,NEARJ=15,F=fs.map(l=>({l,tot:len(l.pts),odc:groups.filter(gr=>gr.c.li===fs.indexOf(l))}));
+  r.jc=[];r.otb=[];r.fsTrim=[];r.fsRest=[];
+  /* titik temu antar jalur feeder: percabangan (T) atau sambungan (ujung ke ujung) */
+  const edges=[],seenE=new Set();
+  F.forEach((A,a)=>[0,A.l.pts.length-1].forEach(ei=>{
+    const e=A.l.pts[ei];let best=null;
+    F.forEach((B,b)=>{if(b===a)return;const pr=projOn(B.l.pts,e);if(pr.d<=NEARJ&&(!best||pr.d<best.pr.d))best={b,pr}});
+    if(!best)return;
+    const B=F[best.b],nearEnd=best.pr.pos<NEARJ||best.pr.pos>B.tot-NEARJ,key=[Math.min(a,best.b),Math.max(a,best.b),nearEnd?'j':'t'+a].join('|');
+    if(seenE.has(key))return;seenE.add(key);
+    edges.push({a,b:best.b,posA:ei===0?0:A.tot,posB:best.pr.pos,pt:best.pr.pt,kind:nearEnd?'sambungan':'percabangan'});
+  }));
+  const adj=F.map(()=>[]);edges.forEach(e=>{adj[e.a].push({o:e.b,e});adj[e.b].push({o:e.a,e})});
+  const comp=(start,avoid)=>{const seen=new Set([avoid,start]),q=[start];while(q.length){const x=q.pop();adj[x].forEach(({o})=>{if(!seen.has(o)){seen.add(o);q.push(o)}})}seen.delete(avoid);return seen};
+  const startPt=l=>fwd?l.pts[0]:l.pts[l.pts.length-1];
+  const isSrc=F.map((A,a)=>!F.some((B,b)=>b!==a&&projOn(B.l.pts,startPt(A.l)).d<=NEARJ));
+  const hasOdc=x=>F[x].odc.length>0;
+  const needed=F.map((A,a)=>{
+    if(hasOdc(a)||isSrc[a])return true;
+    if(!isSrc.some(Boolean))return true;
+    const parts=adj[a].map(({o})=>comp(o,a));
+    return parts.some(p1=>[...p1].some(x=>isSrc[x]))&&parts.some(p2=>[...p2].some(hasOdc))&&parts.length>1;
+  });
+  F.forEach((A,a)=>{if(isSrc[a]&&needed[a]){const p=startPt(A.l);r.otb.push({lat:p.lat,lng:p.lng,name:'OTB/OLT '+pad(r.otb.length+1),note:'Sumber kabel feeder (asumsi di awal gambar feeder), geser bila lokasi OTB/OLT berbeda'})}});
+  let branchLow=0;
+  edges.forEach(e=>{
+    if(!needed[e.a]||!needed[e.b])return;
+    let note;
+    if(e.kind==='percabangan'){
+      const n=[...comp(e.a,e.b)].reduce((t,x)=>t+F[x].odc.length,0);
+      if(!n)return;
+      note=`Closure percabangan feeder, melayani ${n} ODC`+(n<3?' (KURANG DARI 3 ODC, tidak sesuai standar percabangan)':'');if(n<3)branchLow++;
+    }else note='Closure sambungan feeder';
+    r.jc.push({lat:e.pt.lat,lng:e.pt.lng,name:'JC '+pad(r.jc.length+1),note:note+', feeder boleh masuk dan di-splicing di closure, tidak ke ODP',kind:e.kind});
+  });
+  let endsOdc=0,noOdc=0,unused=0,restLen=0;
+  F.forEach((A,a)=>{
+    if(!needed[a]){unused++;r.fsTrim.push(null);r.fsRest.push({...A.l,name:A.l.name+' (tidak diperlukan)'});restLen+=A.tot;return}
+    const P=[...A.odc.map(gr=>gr.c.pos),...edges.filter(e=>(e.a===a||e.b===a)&&needed[e.a]&&needed[e.b]).map(e=>e.a===a?e.posA:e.posB)];
+    if(A.odc.length)endsOdc++;else noOdc++;
+    if(!A.odc.length||!P.length){r.fsTrim.push(A.l);return}
+    const pos=fwd?Math.max(...P):Math.min(...P);
+    if(A.odc.length){const lastOdc=A.odc.reduce((x,y)=>(fwd?y.c.pos>x.c.pos:y.c.pos<x.c.pos)?y:x);r.odc[groups.indexOf(lastOdc)].note+=', TITIK TERMINASI AKHIR FEEDER'}
+    const [u,v]=cutAt(A.l.pts,pos),keep=fwd?u:v,rest=fwd?v:u;
+    r.fsTrim.push({...A.l,pts:keep});
+    if(rest.length>1&&len(rest)>1){r.fsRest.push({...A.l,name:A.l.name+' (sisa, lewat ODC terakhir)',pts:rest});restLen+=len(rest)}
+  });
+  r.fsTrimAll=r.fsTrim;r.fsTrim=r.fsTrim.filter(Boolean);
   $('out').textContent='Menempatkan tiang…';await new Promise(f=>setTimeout(f,30));
-  r.poles=poles([...fs.map(l=>l.pts),...r.drop.map(l=>l.pts)],g,gap,r.odp.filter(o=>!o.tempel),fs.length,r.odc);
+  r.poles=poles([...r.fsTrim.map(l=>l.pts),...r.drop.map(l=>l.tempel?l.pts.slice(0,-1):l.pts)],g,gap,r.odp.filter(o=>!o.tempel),r.fsTrim.length,[...r.odc,...r.jc]);
+  /* validasi: tiang di atas bangunan digeser, lalu dihitung ulang; tiang jauh dari jalan dilaporkan */
+  for(const p of r.poles.filter(p=>g.inBuilding(p))){let ok=false;for(const rad of [2,4,6,8])for(let k=0;k<8&&!ok;k++){const a=k*Math.PI/4,c={lat:p.lat+rad*Math.sin(a)/M,lng:p.lng+rad*Math.cos(a)/(M*Math.cos(p.lat*Math.PI/180))};if(!g.inBuilding(c)&&g.grid.near(c,15)){p.lat=c.lat;p.lng=c.lng;ok=true}}}
+  const inBld=r.poles.filter(p=>g.inBuilding(p)).length,farRoad=r.poles.filter(p=>!g.grid.near(p,15)).length;
+  let fN=0,fNear=0;for(const l of r.fsTrim)for(let i=1;i<l.pts.length;i++){const a=l.pts[i-1],b=l.pts[i],kk=Math.max(1,Math.round(dist(a,b)/10));for(let j=0;j<kk;j++){fN++;if(g.exist.near({lat:a.lat+(b.lat-a.lat)*j/kk,lng:a.lng+(b.lng-a.lng)*j/kk},25))fNear++}}
+  const corridor=g.existCount()?Math.round(100*fNear/(fN||1))+'%':'tidak ada data tiang existing di OSM';
   /* kabel precon distribusi digelar dari tiang ke tiang, melewati tiang feeder yang dipakai ulang */
   const reused=new Set();
   r.drop.forEach((l,i)=>{if(l.patch)return;const a=l.pts[0],b=l.pts[l.pts.length-1],v=r.poles.visits[fs.length+i]||[];
@@ -289,7 +356,7 @@ $('run').onclick=async()=>{
   result=r;draw();$('save').disabled=false;$('run').disabled=false;
   const sum=a=>Math.round(a.reduce((s,x)=>s+x.len,0)).toLocaleString('id-ID')+' m';
   const long=[...r.precon,...r.drop].filter(x=>x.len>+$('max').value).length;
-  $('out').innerHTML=`<table>${[['Rumah/HC',hs.length],['Tidak terlayani (tidak bisa memenuhi '+minO+'-'+n+' rumah/ODP dan '+minC+'-'+m+' ODP/ODC dalam 150 m)',live.length-hs.length],['Kosong/rusak (tidak dimasukkan)',all.length-live.length],...Object.keys(CLS).slice(0,3).map(k=>['HC '+k,hs.filter(h=>h.cls===k).length]),['ODC',r.odc.length],['ODP',r.odp.length],['ODP tempel di rumah (FASUM)',r.odp.filter(o=>o.tempel).length],['ODP berisi tepat '+tgt+' rumah',r.odp.filter(o=>o.homes.length===tgt).length],['ODP berisi lebih dari '+tgt+' rumah',r.odp.filter(o=>o.homes.length>tgt).length],['ODP dengan jarak antar tiang diperlonggar (di bawah '+gap+' m)',r.odp.filter(o=>!o.tempel&&o.lvl<gap).length],['Tidak terlayani karena lebih dari '+2*maxLen+' m dari feeder',farCount],['Tidak terlayani karena aturan ODP/ODC',r.skip.length-farCount],['Tiang berisi lebih dari 1 ODP',r.odp.filter((a,i)=>!a.tempel&&r.odp.some((b,j)=>j>i&&!b.tempel&&dist(a,b)<3)).length],['ODC berisi '+m+' ODP',groups.filter(x=>x.odps.length===m).length],['ODC berisi '+(m-1)+' ODP (sudah mentok, tidak bisa '+m+')',groups.filter(x=>x.odps.length===m-1).length],['ODC di luar '+minC+'-'+m+' ODP',groups.filter(x=>x.odps.length<minC||x.odps.length>m).length],['ODP di luar '+minO+'-'+n+' rumah (selain pengecualian sisa 9 HP)',r.odp.filter(o=>!(o.last&&o.homes.length===9)&&(o.homes.length<minO||o.homes.length>n)).length],['ODP sisa berisi 9 HP (pengecualian)',r.odp.filter(o=>o.homes.length===9).length],...['T6','T7','T9'].map(t=>['Tiang '+t,r.poles.filter(x=>x.type===t).length]),['Tiang feeder dipakai ulang precon distribusi',reused.size],['Tiang tambahan khusus precon distribusi dan ODP',r.poles.filter(x=>!x.feeder).length],['Total precon distribusi',sum(r.drop)],['Total precon HC',sum(r.precon)],['Precon HC bersilangan sebelum dirapikan',xBefore],['Precon HC masih bersilangan',xLeft],['Feeder yang berada di jalan OSM',fRoad+'%'],['Precon distribusi lebih dari '+maxLen+' m',r.drop.filter(x=>x.len>maxLen).length],['Precon HC lebih dari '+maxLen+' m',r.precon.filter(x=>x.len>maxLen).length]].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</table><p>Topologi: ${groups.length===1?'1 ODC, gunakan looping feeder (tanpa branching).':groups.length<3?groups.length+' ODC berada langsung di jalur feeder, tanpa branching (minimal 3 ODC).':groups.length+' ODC berada langsung di jalur feeder, sehingga tidak ada kabel branching. Branching baru diperbolehkan bila ada kebutuhan topologi.'} ${xLeft?`<b>Masih ada ${xLeft} pasang precon HC bersilangan yang tidak bisa dipisahkan dalam batas 150 m, periksa manual.</b> `:''}Precon distribusi mengikuti jalan OSM; precon HC (jaring pink) ditarik lurus dari ODP ke rumah, maksimal 150 m. ${fRoad<80?'<b>Peringatan: feeder banyak menyimpang dari jalan OSM, periksa di Google Earth.</b> ':''}Posisi jalan tidak bisa dicek terhadap Street View dari aplikasi ini. Klik titik tiang untuk mengganti T6/T7/T9, atau titik rumah untuk mengganti klasifikasinya (lalu klik Buat desain).</p>`;
+  $('out').innerHTML=`<table>${[['Rumah/HC',hs.length],['Tidak terlayani (tidak bisa memenuhi '+minO+'-'+n+' rumah/ODP dan '+minC+'-'+m+' ODP/ODC dalam 150 m)',live.length-hs.length],['Kosong/rusak (tidak dimasukkan)',all.length-live.length],...Object.keys(CLS).slice(0,3).map(k=>['HC '+k,hs.filter(h=>h.cls===k).length]),['ODC',r.odc.length],['ODP',r.odp.length],['ODP tempel di rumah (FASUM)',r.odp.filter(o=>o.tempel).length],['ODP berisi tepat '+tgt+' rumah',r.odp.filter(o=>o.homes.length===tgt).length],['ODP berisi lebih dari '+tgt+' rumah',r.odp.filter(o=>o.homes.length>tgt).length],['ODP dengan jarak antar tiang diperlonggar (di bawah '+gap+' m)',r.odp.filter(o=>!o.tempel&&o.lvl<gap).length],['Tidak terlayani karena lebih dari '+2*maxLen+' m dari feeder',farCount],['Tidak terlayani karena aturan ODP/ODC',r.skip.length-farCount],['Tiang berisi 2 ODP (terpaksa, tidak ada tempat tiang lain)',r.odp.filter(o=>o.shared).length],['Tiang berisi lebih dari 2 ODP',r.odp.filter(a=>!a.tempel&&r.odp.filter(b=>b!==a&&!b.tempel&&dist(a,b)<3).length>=2).length],['Sumber feeder OTB/OLT (awal gambar)',r.otb.length],['Closure (JC) percabangan',r.jc.filter(x=>x.kind==='percabangan').length],['Closure (JC) sambungan',r.jc.filter(x=>x.kind==='sambungan').length],['Percabangan melayani kurang dari 3 ODC',branchLow],['Jalur feeder berakhir di ODC',endsOdc],['Jalur feeder tanpa ODC (tetap dipakai)',noOdc],['Jalur feeder tidak diperlukan (dipindah ke sisa)',unused],['Feeder sisa melewati ODC terakhir (dipotong, m)',Math.round(restLen)],['ODC berisi '+m+' ODP',groups.filter(x=>x.odps.length===m).length],['ODC berisi '+(m-1)+' ODP (sudah mentok, tidak bisa '+m+')',groups.filter(x=>x.odps.length===m-1).length],['ODC di luar '+minC+'-'+m+' ODP',groups.filter(x=>x.odps.length<minC||x.odps.length>m).length],['ODP di luar '+minO+'-'+n+' rumah (selain pengecualian sisa 9 HP)',r.odp.filter(o=>!(o.last&&o.homes.length===9)&&(o.homes.length<minO||o.homes.length>n)).length],['ODP sisa berisi 9 HP (pengecualian)',r.odp.filter(o=>o.homes.length===9).length],...['T6','T7','T9'].map(t=>['Tiang '+t,r.poles.filter(x=>x.type===t).length]),['Tiang existing provider terbaca dari OSM',g.existCount()],['Tiang baru berada di dekat tiang existing (maks. 6 m)',g.existCount()?r.poles.filter(p=>g.exist.near(p,6)).length:0],['Feeder dalam 25 m dari tiang existing',corridor],['Tiang di atas bangunan (OSM)',inBld],['Tiang lebih dari 15 m dari jalan',farRoad],['Tiang feeder dipakai ulang precon distribusi',reused.size],['Tiang tambahan khusus precon distribusi dan ODP',r.poles.filter(x=>!x.feeder).length],['Total precon distribusi',sum(r.drop)],['Total precon HC',sum(r.precon)],['Precon HC bersilangan sebelum dirapikan',xBefore],['Precon HC masih bersilangan',xLeft],['Feeder yang berada di jalan OSM',fRoad+'%'],['Precon distribusi lebih dari '+maxLen+' m',r.drop.filter(x=>x.len>maxLen).length],['Precon HC lebih dari '+maxLen+' m',r.precon.filter(x=>x.len>maxLen).length]].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</table><p>Alur: OTB/OLT → Feeder → Closure (JC, hanya bila ada percabangan atau sambungan) → ODC (terminasi akhir feeder) → Precon Distribusi → ODP → Precon HC → Homepass. Feeder tidak masuk ke ODP.</p><p>Tiang mengikuti pola tiang existing provider yang tercatat di OSM; tidak semua tiang tercatat, jadi validasi lewat citra terbaru atau survei lapangan.</p><p>Topologi: ${groups.length===1?'1 ODC, gunakan looping feeder (tanpa branching).':groups.length<3?groups.length+' ODC berada langsung di jalur feeder, tanpa branching (minimal 3 ODC).':groups.length+' ODC berada langsung di jalur feeder, sehingga tidak ada kabel branching. Branching baru diperbolehkan bila ada kebutuhan topologi.'} ${xLeft?`<b>Masih ada ${xLeft} pasang precon HC bersilangan yang tidak bisa dipisahkan dalam batas 150 m, periksa manual.</b> `:''}Precon distribusi mengikuti jalan OSM; precon HC (jaring pink) ditarik lurus dari ODP ke rumah, maksimal 150 m. ${fRoad<80?'<b>Peringatan: feeder banyak menyimpang dari jalan OSM, periksa di Google Earth.</b> ':''}Posisi jalan tidak bisa dicek terhadap Street View dari aplikasi ini. Klik titik tiang untuk mengganti T6/T7/T9, atau titik rumah untuk mengganti klasifikasinya (lalu klik Buat desain).</p>`;
 };
 const inside=(p,poly)=>poly.reduce((r,a,i)=>{const b=poly[(i||poly.length)-1];return (a.lat>p.lat)!==(b.lat>p.lat)&&p.lng<(b.lng-a.lng)*(p.lat-a.lat)/(b.lat-a.lat)+a.lng?!r:r},false);
 async function buildings(){
@@ -318,12 +385,13 @@ async function overpass(q,ms){
 }
 async function roads(pts){
   const la=pts.map(p=>p.lat),ln=pts.map(p=>p.lng),min=a=>a.reduce((x,y)=>Math.min(x,y))-.002,max=a=>a.reduce((x,y)=>Math.max(x,y))+.002;
-  const q=`[out:json][timeout:60];(way[highway~"^(trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|track)(_link)?$"](${min(la)},${min(ln)},${max(la)},${max(ln)});way[building](${min(la)},${min(ln)},${max(la)},${max(ln)}););out geom;`;
+  const q=`[out:json][timeout:60];(way[highway~"^(trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|track)(_link)?$"](${min(la)},${min(ln)},${max(la)},${max(ln)});way[building](${min(la)},${min(ln)},${max(la)},${max(ln)});node[power=pole](${min(la)},${min(ln)},${max(la)},${max(ln)});node[man_made=utility_pole](${min(la)},${min(ln)},${max(la)},${max(ln)}););out geom;`;
   const res=await overpass(q,90000);
   if(!res.ok)throw Error(res.status);
-  const nodes=new Map(),grid=hash(),bcell=new Map(),BS=.0003;
+  const nodes=new Map(),grid=hash(),exist=hash(),bcell=new Map(),BS=.0003;let nExist=0;
   const node=p=>{const k=p.lat.toFixed(7)+','+p.lng.toFixed(7);let n=nodes.get(k);if(!n){n={lat:p.lat,lng:p.lng,adj:new Map(),main:false};nodes.set(k,n);grid.add(n)}return n};
   for(const w of (await res.json()).elements){
+    if(w.type==='node'){exist.add({lat:w.lat,lng:w.lon});nExist++;continue}
     if(w.tags.building){
       const pts=w.geometry.map(x=>({lat:x.lat,lng:x.lon})),pl={pts,a:Math.min(...pts.map(x=>x.lat)),b:Math.max(...pts.map(x=>x.lat)),c:Math.min(...pts.map(x=>x.lng)),d:Math.max(...pts.map(x=>x.lng))};
       for(let y=Math.floor(pl.a/BS);y<=Math.floor(pl.b/BS);y++)for(let x=Math.floor(pl.c/BS);x<=Math.floor(pl.d/BS);x++)(bcell.get(y+','+x)||bcell.set(y+','+x,[]).get(y+','+x)).push(pl);
@@ -338,7 +406,7 @@ async function roads(pts){
   }
   if(!nodes.size)throw Error('tidak ada jalan');
   const memo=new Map();
-  return {grid,nearAny:p=>grid.near(p,150),near:p=>{let n=memo.get(p);if(n===undefined)memo.set(p,n=grid.near(p,60));return n},
+  return {grid,exist,existCount:()=>nExist,nearAny:p=>grid.near(p,150),near:p=>{let n=memo.get(p);if(n===undefined)memo.set(p,n=grid.near(p,60));return n},
     inBuilding:p=>(bcell.get(Math.floor(p.lat/BS)+','+Math.floor(p.lng/BS))||[]).some(b=>p.lat>=b.a&&p.lat<=b.b&&p.lng>=b.c&&p.lng<=b.d&&inside(p,b.pts))};
 }
 /* indeks kisi agar pencarian titik terdekat cepat */
@@ -366,11 +434,14 @@ const dirAt=n=>{for(const [v] of n.adj)return unit(n,v);return null};
 /* posisi tiang 3,5-7 m dari tengah jalan yang bebas bangunan; null bila tidak ada tempat menanam tiang */
 function offsetPos(g,p,dir,side=1){
   if(!dir)return {pos:p,side};
-  const cs=Math.cos(p.lat*Math.PI/180);
-  for(const off of [3.5,5,7])for(const sd of [side,-side]){
-    const c={lat:p.lat-sd*off*dir.y/M,lng:p.lng+sd*off*dir.x/(M*cs)};
-    if(!g.inBuilding(c))return {pos:c,side:sd};
-  }
+  const cs=Math.cos(p.lat*Math.PI/180),at=(sl,off,sd)=>({lat:p.lat+sl*dir.x/M-sd*off*dir.y/M,lng:p.lng+sl*dir.y/(M*cs)+sd*off*dir.x/(M*cs)});
+  const ring=c=>{for(let k=0;k<8;k++){const a=k*Math.PI/4;if(g.inBuilding({lat:c.lat+2*Math.sin(a)/M,lng:c.lng+2*Math.cos(a)/(M*cs)}))return false}return true};
+  /* ikuti pola tiang existing provider bila ada di sekitar */
+  const ex=g.exist&&g.exist.near(p,12);
+  if(ex){const vx=(ex.lat-p.lat)*M,vy=(ex.lng-p.lng)*M*cs,sd=(vx*-dir.y+vy*dir.x)>=0?1:-1,c={lat:ex.lat+2*dir.x/M,lng:ex.lng+2*dir.y/(M*cs)};if(!g.inBuilding(c)&&ring(c))return {pos:c,side:sd,ref:true}}
+  /* pinggir jalan, di celah antar bangunan, tidak di atas bangunan */
+  for(const sl of [0,3,-3,6,-6,9,-9])for(const off of [3.5,5,7])for(const sd of [side,-side]){const c=at(sl,off,sd);if(!g.inBuilding(c)&&ring(c))return {pos:c,side:sd}}
+  for(const off of [3.5,5,7])for(const sd of [side,-side]){const c=at(0,off,sd);if(!g.inBuilding(c))return {pos:c,side:sd}}
   return null;
 }
 /* Precon HC tidak boleh bersilangan: tukar rumah antar-ODP bila garisnya berpotongan (total kabel selalu memendek) */
@@ -402,9 +473,9 @@ function poles(lines,g,gap,seed=[],nFeed=0,seedF=[]){
   /* geser tiang 3,5-7 m dari tengah jalan, hindari bangunan OSM */
   const put=(p,dir,f)=>{
     const q=idx.near(p,14);if(q)return q;
-    let pos=p;
-    if(dir&&g){const o=offsetPos(g,p,dir,side);if(o){pos=o.pos;side=o.side}}
-    return add(pos,typeAt(p),f)};
+    let pos=p,ref=false;
+    if(dir&&g){const o=offsetPos(g,p,dir,side);if(o){pos=o.pos;side=o.side;ref=!!o.ref}}
+    const nq=add(pos,typeAt(p),f);if(ref)nq.ref=true;return nq};
   /* ODC dan ODP wajib berada di tiang: tiang perangkat dibuat lebih dulu (ODC ada di jalur feeder) */
   const seedPole=(d,f)=>{const q=idx.near(d,3);if(!q)return add(d,typeAt(d),f);if(f&&!q.feeder){q.feeder=true;fidx.add(q)}return q};
   seedF.forEach(d=>seedPole(d,true));seed.forEach(d=>seedPole(d,false));
@@ -418,7 +489,9 @@ function poles(lines,g,gap,seed=[],nFeed=0,seedF=[]){
       const a=l[i-1],b=l[i],k=Math.ceil(dist(a,b)/3)||1;dir=unit(a,b);
       for(let j=1;j<=k;j++){
         const s={lat:a.lat+(b.lat-a.lat)*j/k,lng:a.lng+(b.lng-a.lng)*j/k},hit=(!isF&&fidx.near(s,25))||idx.near(s,10);
+        const exN=g&&g.exist&&g.exist.near(s,8);
         if(hit)last=use(hit);
+        else if(exN&&dist(last,s)>=gap*0.6)last=use(put(s,dir,isF));
         else if(dist(last,s)>gap)last=use(put(before,dir,isF));
         if(b.adj?.size>=4&&j===k)last=use(put(b,null,isF));
         before=s;
@@ -433,7 +506,8 @@ function draw(keep){
   const line=(l,color,w)=>L.polyline(l.pts,{color,weight:w}).bindTooltip(l.name+(l.len?` (${Math.round(l.len)} m)`:'')).addTo(layer);
   const dot=(p,color,r)=>L.circleMarker(p,{radius:r,color:'#fff',weight:1,fillColor:color,fillOpacity:1}).bindTooltip(p.name).addTo(layer);
   bounds.forEach(b=>L.polyline(b,{color:'#ffffff',weight:2,dashArray:'6'}).addTo(layer));
-  picked('f',feeders).forEach(l=>line(l,'#ff3b30',5));
+  (result?result.fsTrim:picked('f',feeders)).forEach(l=>line(l,'#ff3b30',5));
+  result?.fsRest.forEach(l=>L.polyline(l.pts,{color:'#adb5bd',weight:3,dashArray:'4'}).bindTooltip(l.name).addTo(layer));
   result?.precon.forEach(l=>line(l,l.len>+$('max').value?'#ff00ff':'#ffe14d',1));
   result?.branch.forEach(l=>line(l,'#ffaa00',3));
   result?.drop.forEach(l=>line(l,'#2ee6ff',3));
@@ -443,6 +517,8 @@ function draw(keep){
   result?.poles.forEach(p=>{const col={T6:'#ffffff',T7:'#000000',T9:'#e8006f'},m=dot(p,col[p.type],4);m.on('click',()=>{p.type={T6:'T7',T7:'T9',T9:'T6'}[p.type];p.name=p.name.replace(/T\d/,p.type);m.setStyle({fillColor:col[p.type]}).setTooltipContent(p.name)})});
   result?.odp.forEach(p=>dot(p,'#f08c00',7));
   result?.odc.forEach(p=>dot(p,'#7048e8',10));
+  result?.jc.forEach(p=>dot(p,'#ff8c00',8));
+  result?.otb.forEach(p=>dot(p,'#00c853',10));
   if(layer.getLayers().length&&!keep)map.fitBounds(layer.getBounds());
 }
 const esc=s=>String(s).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
@@ -458,11 +534,11 @@ $('save').onclick=async()=>{
   const blocks=[];for(let i=0;i<r.precon.length;i+=512)blocks.push(r.precon.slice(i,i+512).map(l=>{const h=l.pts[l.pts.length-1];return {name:l.name,lat:h.lat,lng:h.lng,note:h.cls}}));
   const area=(bounds.length?bounds:blocks.map(hull)).map(b=>({name:'512',poly:b}));
   const tiang=t=>r.poles.filter(x=>x.type===t);
-  const kml=`<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>APD Desain FTTH</name>${style('area','ff00ffff','placemark_circle')}${style('feeder','ff0000ff','placemark_circle',5)}${style('branch','ff00aaff','placemark_circle',3)}${style('p6','ff00ffff','shaded_dot')}${style('p7','ff000000','shaded_dot')}${style('p9','ffff0000','shaded_dot')}${style('odc','ff0000ff','triangle')}${style('odp','ffff0000','triangle')}${style('dist','ffff00aa','placemark_circle',3)}${style('hcl','ff7f00ff','placemark_circle')}${style('slack','ff0000ff','target')}${style('hp','','placemark_circle')}
+  const kml=`<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>APD Desain FTTH</name>${style('area','ff00ffff','placemark_circle')}${style('feeder','ff0000ff','placemark_circle',5)}${style('branch','ff00aaff','placemark_circle',3)}${style('p6','ff00ffff','shaded_dot')}${style('p7','ff000000','shaded_dot')}${style('p9','ffff0000','shaded_dot')}${style('odc','ff0000ff','triangle')}${style('odp','ffff0000','triangle')}${style('dist','ffff00aa','placemark_circle',3)}${style('hcl','ff7f00ff','placemark_circle')}${style('slack','ff0000ff','target')}${style('hp','','placemark_circle')}${style('jc','ff00a5ff','square')}${style('otb','ff00ff00','donut')}
 ${set('BOUNDARY','area',area)}
-${dir('CABLE',set('FEEDER','feeder',r.fs)+(r.branch.length?set('BRANCHING','branch',r.branch):''))}
+${dir('CABLE',set('FEEDER','feeder',r.fsTrim)+(r.fsRest.length?set('FEEDER SISA (tidak terpakai)','feeder',r.fsRest):'')+(r.branch.length?set('BRANCHING','branch',r.branch):''))}
 ${dir('POLE',set('PN 6M','p6',tiang('T6'),'T6')+set('PN 7M','p7',tiang('T7'),'T7')+set('PN 9M','p9',tiang('T9'),'T9'))}
-${set('ODC','odc',r.odc)}${set('ODP','odp',r.odp.filter(o=>!o.tempel))}${r.odp.some(o=>o.tempel)?set('ODP TEMPEL (FASUM)','odp',r.odp.filter(o=>o.tempel)):''}
+${r.otb.length?set('OTB-OLT','otb',r.otb):''}${r.jc.length?set('CLOSURE (JC)','jc',r.jc):''}${set('ODC','odc',r.odc)}${set('ODP','odp',r.odp.filter(o=>!o.tempel))}${r.odp.some(o=>o.tempel)?set('ODP TEMPEL (FASUM)','odp',r.odp.filter(o=>o.tempel)):''}
 ${dir('PRECON DIST',byLen(r.drop.filter(l=>!l.patch),'dist','100 M')+set('PATCHCORE','dist',r.drop.filter(l=>l.patch),'PATCHCORE SC - SC 3 M'))}
 ${dir('PRECON HC',byLen(r.precon,'hcl','100M'))}
 ${r.skip.length?set('HP TIDAK TERLAYANI','hp',r.skip.map(h=>({...h,note:'Tidak terlayani'}))):''}${set('SLACK ODC','slack',r.odc.map(o=>({...o,name:'SLACK '+o.name,note:''})))}
